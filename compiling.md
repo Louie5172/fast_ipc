@@ -1,0 +1,1 @@
+g++ -std=c++20 -g -O0 -pthread -Iinclude tests/test.cpp -o test
