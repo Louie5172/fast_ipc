@@ -1,6 +1,8 @@
 #include "channel.hpp"
+#include "process_lock.hpp"
 
 #include <sys/mman.h>
+#include <sys/stat.h>
 #include <fcntl.h>
 #include <unistd.h>
 #include <iostream>
@@ -9,10 +11,26 @@
 #include <thread>
 
 int main() {
+    ProcessLock lock("/tmp/fastipc_reader.lock");
+
+    if (!lock.try_acquire()) {
+        std::cerr << "Cannot acquire reader ownership\n";
+        return 1;
+    }
+
     int fd = shm_open("/my_channel", O_RDWR, 0600);
 
     if (fd == -1) {
         perror("shm_open");
+        return 1;
+    }
+
+    struct stat st {};
+
+    if (fstat(fd, &st) == -1 ||
+        st.st_size != sizeof(Channel)) {
+        std::cerr << "Invalid channel size\n";
+        close(fd);
         return 1;
     }
 
@@ -32,23 +50,39 @@ int main() {
 
     std::cout << "Reader PID: " << getpid() << std::endl;
 
+    bool disconnected = false;
+    pid_t previous_pid = 0;
+
     while (true) {
+        update_heartbeat(channel->consumer);
+
+        pid_t writer_pid = channel->producer.pid.load(
+            std::memory_order_acquire
+        );
+
+        bool alive = is_alive(writer_pid);
+
+        if (!alive && !disconnected) {
+            std::cout << "Writer disconnected\n";
+            disconnected = true;
+        }
+
+        if (alive &&
+            (disconnected || writer_pid != previous_pid)) {
+
+            std::cout << "Writer connected: "
+                      << writer_pid << std::endl;
+
+            disconnected = false;
+            previous_pid = writer_pid;
+        }
+
         int value;
 
         if (channel->request.pop(value)) {
-            update_heartbeat(channel->consumer);
-
-            std::cout << "Received: " << value << std::endl;
+            std::cout << "Received: "
+                      << value << std::endl;
         } else {
-            pid_t writer_pid = channel->producer.pid.load(
-                std::memory_order_acquire
-            );
-
-            if (!is_alive(writer_pid)) {
-                std::cout << "Writer has crashed\n";
-                break;
-            }
-
             std::this_thread::sleep_for(
                 std::chrono::milliseconds(10)
             );
@@ -57,6 +91,4 @@ int main() {
 
     munmap(ptr, sizeof(Channel));
     close(fd);
-
-    return 0;
 }

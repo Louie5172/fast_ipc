@@ -3,11 +3,13 @@
 #include <atomic>
 #include <array>
 #include <cstddef>
+#include <algorithm>
 
 template<typename T, std::size_t N>
 class RingBuffer {
 private:
     static_assert(N >= 2);
+    static_assert(std::atomic<std::size_t>::is_always_lock_free);
 
     std::array<T, N> buffer;
 
@@ -18,7 +20,9 @@ private:
     alignas(64) std::size_t cached_head{0};
 
 public:
-    bool push(const T& value) {
+    // ZERO-COPY PRODUCER
+
+    T* reserve() {
         auto h = head.load(std::memory_order_relaxed);
         auto next = (h + 1) % N;
 
@@ -26,73 +30,109 @@ public:
             cached_tail = tail.load(std::memory_order_acquire);
 
             if (next == cached_tail)
-                return false;
+                return nullptr;
         }
 
-        buffer[h] = value;
-
-        head.store(next, std::memory_order_release);
-
-        return true;
+        return &buffer[h];
     }
 
-    bool pop(T& value) {
+    void publish() {
+        auto h = head.load(std::memory_order_relaxed);
+
+        head.store((h + 1) % N, std::memory_order_release);
+    }
+
+    // ZERO-COPY CONSUMER
+
+    const T* peek() {
         auto t = tail.load(std::memory_order_relaxed);
 
         if (t == cached_head) {
             cached_head = head.load(std::memory_order_acquire);
 
             if (t == cached_head)
-                return false;
+                return nullptr;
         }
 
-        value = buffer[t];
+        return &buffer[t];
+    }
+
+    void consume() {
+        auto t = tail.load(std::memory_order_relaxed);
 
         tail.store((t + 1) % N, std::memory_order_release);
+    }
+
+    // ORIGINAL COPY-BASED INTERFACE
+
+    bool push(const T& value) {
+        T* slot = reserve();
+
+        if (!slot)
+            return false;
+
+        *slot = value;
+        publish();
 
         return true;
     }
 
-    std::size_t push_batch(const T* values, std::size_t count) {
+    bool pop(T& value) {
+        const T* slot = peek();
+
+        if (!slot)
+            return false;
+
+        value = *slot;
+        consume();
+
+        return true;
+    }
+
+    // BATCH OPERATIONS
+
+    std::size_t push_batch(const T* values,
+                           std::size_t count) {
         auto h = head.load(std::memory_order_relaxed);
 
-        std::size_t free = (cached_tail + N - h - 1) % N;
+        auto free = (cached_tail + N - h - 1) % N;
 
         if (free < count) {
             cached_tail = tail.load(std::memory_order_acquire);
             free = (cached_tail + N - h - 1) % N;
         }
 
-        std::size_t n = std::min(count, free);
+        auto n = std::min(count, free);
 
-        if (n == 0) return 0;
+        if (n == 0)
+            return 0;
 
-        for (std::size_t i = 0; i < n; ++i) {
+        for (std::size_t i = 0; i < n; ++i)
             buffer[(h + i) % N] = values[i];
-        }
 
         head.store((h + n) % N, std::memory_order_release);
 
         return n;
     }
 
-    std::size_t pop_batch(T* values, std::size_t count) {
+    std::size_t pop_batch(T* values,
+                          std::size_t count) {
         auto t = tail.load(std::memory_order_relaxed);
 
-        std::size_t available = (cached_head + N - t) % N;
+        auto available = (cached_head + N - t) % N;
 
         if (available < count) {
             cached_head = head.load(std::memory_order_acquire);
             available = (cached_head + N - t) % N;
         }
 
-        std::size_t n = std::min(count, available);
+        auto n = std::min(count, available);
 
-        if (n == 0) return 0;
+        if (n == 0)
+            return 0;
 
-        for (std::size_t i = 0; i < n; ++i) {
+        for (std::size_t i = 0; i < n; ++i)
             values[i] = buffer[(t + i) % N];
-        }
 
         tail.store((t + n) % N, std::memory_order_release);
 
